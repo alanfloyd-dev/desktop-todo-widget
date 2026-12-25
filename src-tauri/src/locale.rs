@@ -1,8 +1,8 @@
 //! Product UI language resolution.
 //!
-//! v1 supports exactly three user choices — System, English, and Simplified
-//! Chinese — and deliberately does not implement a general locale framework:
-//! no region fallback chains, no traditional Chinese, no per-region variants.
+//! Supports four user choices — System, English, Simplified Chinese, and
+//! Traditional Chinese — and deliberately does not implement a general locale
+//! framework: no region fallback chains, no per-region variants.
 //!
 //! The persisted choice lives in `ProductSettings.language`; the concrete
 //! language is derived from that choice plus the operating system locale. The
@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 /// The user's persisted language preference.
 ///
 /// The serialized names are the BCP-47-shaped tags the frontend persists and
-/// renders (`system`, `en`, `zh-Hans`), so the settings document has one spelling
+/// renders (`system`, `en`, `zh-Hans`, `zh-Hant`), so the settings document has
+/// one spelling
 /// for each language instead of a Rust-side and a JavaScript-side variant.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Language {
@@ -28,6 +29,9 @@ pub enum Language {
     /// Force Simplified Chinese regardless of the system locale.
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    /// Force Traditional Chinese regardless of the system locale.
+    #[serde(rename = "zh-Hant")]
+    TraditionalChinese,
 }
 
 /// A concrete language the UI can be rendered in.
@@ -35,6 +39,7 @@ pub enum Language {
 pub enum ActiveLanguage {
     English,
     SimplifiedChinese,
+    TraditionalChinese,
 }
 
 impl Language {
@@ -43,9 +48,12 @@ impl Language {
         match self {
             Self::English => ActiveLanguage::English,
             Self::SimplifiedChinese => ActiveLanguage::SimplifiedChinese,
+            Self::TraditionalChinese => ActiveLanguage::TraditionalChinese,
             Self::System => {
                 if is_simplified_chinese_locale(system_locale) {
                     ActiveLanguage::SimplifiedChinese
+                } else if is_traditional_chinese_locale(system_locale) {
+                    ActiveLanguage::TraditionalChinese
                 } else {
                     ActiveLanguage::English
                 }
@@ -58,9 +66,7 @@ impl Language {
 ///
 /// `zh-CN` and `zh-SG` are the two Simplified Chinese regions; every other
 /// `zh-Hans*` script tag is Simplified Chinese by declaration. Script subtags
-/// win over a conflicting region (`zh-Hans-TW` is still Simplified), and
-/// Traditional Chinese (`zh-TW`, `zh-HK`, `zh-Hant`) intentionally falls back
-/// to English because v1 does not ship a Traditional Chinese catalog.
+/// win over a conflicting region (`zh-Hans-TW` is still Simplified).
 pub fn is_simplified_chinese_locale(locale: &str) -> bool {
     let trimmed = locale.trim();
     if trimmed.is_empty() {
@@ -93,12 +99,47 @@ pub fn is_simplified_chinese_locale(locale: &str) -> bool {
         .any(|subtag| subtag == "cn" || subtag == "sg")
 }
 
+/// True when a BCP-47 tag names a Traditional Chinese UI.
+///
+/// `zh-Hant*` is Traditional Chinese by declaration; `zh-TW`, `zh-HK`, and
+/// `zh-MO` are the Traditional Chinese regions. A `zh-Hans` script subtag wins
+/// over a conflicting region (`zh-Hans-TW` is still Simplified).
+pub fn is_traditional_chinese_locale(locale: &str) -> bool {
+    let trimmed = locale.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let trimmed = trimmed.split(['.', '@']).next().unwrap_or(trimmed);
+    let primary = trimmed
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if primary != "zh" {
+        return false;
+    }
+    let subtags: Vec<String> = trimmed
+        .split(['-', '_'])
+        .skip(1)
+        .map(|subtag| subtag.to_ascii_lowercase())
+        .collect();
+    if subtags.iter().any(|subtag| subtag == "hans") {
+        return false;
+    }
+    if subtags.iter().any(|subtag| subtag == "hant") {
+        return true;
+    }
+    subtags
+        .iter()
+        .any(|subtag| subtag == "tw" || subtag == "hk" || subtag == "mo")
+}
+
 /// Native menu labels.
 ///
 /// The native tray/context menu is the one product surface that is not built
 /// from the frontend catalog, so its handful of fixed labels live here. They
-/// mirror the frontend keys `menu.*`, and the same Simplified Chinese wording is
-/// used in both places.
+/// mirror the frontend keys `menu.*`, and the same Chinese wording is used in
+/// both places.
 pub struct NativeLabels {
     /// The product identity shown as the tray/context-menu heading. One of the
     /// few UI surfaces where the product may name itself: the user has to be able
@@ -172,12 +213,32 @@ const SIMPLIFIED_CHINESE_LABELS: NativeLabels = NativeLabels {
     quit: "退出",
 };
 
+const TRADITIONAL_CHINESE_LABELS: NativeLabels = NativeLabels {
+    product_name: PRODUCT_NAME,
+    github: "GitHub ↗",
+    show_widget: "顯示小工具",
+    window_mode: "視窗模式",
+    sidebar: "側邊欄",
+    floating: "懸浮",
+    desktop: "桌面",
+    side: "停靠方向",
+    left: "左側",
+    right: "右側",
+    lock_position: "鎖定位置",
+    always_on_top: "永遠置頂",
+    expand_floating: "展開懸浮窗",
+    collapse_floating: "折疊為懸浮球",
+    settings: "設定",
+    quit: "結束",
+};
+
 impl ActiveLanguage {
     /// Fixed labels for the native menus.
     pub fn labels(self) -> &'static NativeLabels {
         match self {
             Self::English => &ENGLISH_LABELS,
             Self::SimplifiedChinese => &SIMPLIFIED_CHINESE_LABELS,
+            Self::TraditionalChinese => &TRADITIONAL_CHINESE_LABELS,
         }
     }
 }
@@ -197,7 +258,7 @@ pub fn system_locale() -> &'static str {
 
 /// The locale tag handed to the frontend for `System` resolution.
 ///
-/// The frontend applies the same Simplified Chinese rule as [`Language::resolve`],
+/// The frontend applies the same Chinese rules as [`Language::resolve`],
 /// so exposing the raw system locale keeps a single source of truth instead of
 /// duplicating locale detection in JavaScript. An empty string means the system
 /// locale could not be read and resolves to English on both sides.
@@ -328,14 +389,19 @@ mod tests {
     }
 
     #[test]
-    fn traditional_chinese_falls_back_to_english_in_v1() {
-        for locale in ["zh-TW", "zh-HK", "zh-Hant", "zh-Hant-HK"] {
+    fn system_language_follows_traditional_chinese_locales() {
+        for locale in ["zh-TW", "zh-HK", "zh-MO", "zh-Hant", "zh-Hant-HK", "zh_TW.UTF-8"] {
             assert_eq!(
                 Language::System.resolve(locale),
-                ActiveLanguage::English,
-                "{locale} has no v1 catalog and must fall back to English"
+                ActiveLanguage::TraditionalChinese,
+                "{locale} should resolve to Traditional Chinese"
             );
         }
+        // A Simplified script subtag wins over a Traditional region.
+        assert_eq!(
+            Language::System.resolve("zh-Hans-TW"),
+            ActiveLanguage::SimplifiedChinese
+        );
     }
 
     #[test]
@@ -355,6 +421,10 @@ mod tests {
             Language::SimplifiedChinese.resolve("en-US"),
             ActiveLanguage::SimplifiedChinese
         );
+        assert_eq!(
+            Language::TraditionalChinese.resolve("en-US"),
+            ActiveLanguage::TraditionalChinese
+        );
         // The default preference is System.
         assert_eq!(Language::default(), Language::System);
     }
@@ -366,13 +436,14 @@ mod tests {
     }
 
     /// The persisted names are part of the settings contract with the frontend,
-    /// which sends and reads `system` / `en` / `zh-Hans`.
+    /// which sends and reads `system` / `en` / `zh-Hans` / `zh-Hant`.
     #[test]
     fn language_serializes_with_the_frontend_tags() {
         for (language, tag) in [
             (Language::System, "\"system\""),
             (Language::English, "\"en\""),
             (Language::SimplifiedChinese, "\"zh-Hans\""),
+            (Language::TraditionalChinese, "\"zh-Hant\""),
         ] {
             assert_eq!(serde_json::to_string(&language).expect("serialize"), tag);
             assert_eq!(
@@ -409,7 +480,7 @@ mod tests {
             .collect()
     }
 
-    /// The two UI catalogs must declare exactly the same keys.
+    /// The UI catalogs must declare exactly the same keys.
     ///
     /// A key present in only one language silently renders the English string (or
     /// the raw key) for the other, and an orphan key is dead copy nobody notices.
@@ -420,11 +491,17 @@ mod tests {
     fn ui_catalogs_declare_the_same_keys() {
         let source = include_str!("../../src/i18n/catalog.ts");
         let english = catalog_keys(source, "export const en", Some("export const zhHans"));
-        let chinese = catalog_keys(source, "export const zhHans", None);
+        let chinese = catalog_keys(
+            source,
+            "export const zhHans",
+            Some("export const zhHant"),
+        );
+        let traditional = catalog_keys(source, "export const zhHant", None);
 
         let to_set = |keys: &[String]| keys.iter().cloned().collect::<std::collections::BTreeSet<_>>();
         let english_keys = to_set(&english);
         let chinese_keys = to_set(&chinese);
+        let traditional_keys = to_set(&traditional);
 
         let missing_in_chinese: Vec<&String> = english_keys.difference(&chinese_keys).collect();
         let missing_in_english: Vec<&String> = chinese_keys.difference(&english_keys).collect();
@@ -435,6 +512,18 @@ mod tests {
         assert!(
             missing_in_english.is_empty(),
             "missing from en: {missing_in_english:?}"
+        );
+        let missing_in_traditional: Vec<&String> =
+            english_keys.difference(&traditional_keys).collect();
+        let traditional_orphans: Vec<&String> =
+            traditional_keys.difference(&english_keys).collect();
+        assert!(
+            missing_in_traditional.is_empty(),
+            "missing from zh-Hant: {missing_in_traditional:?}"
+        );
+        assert!(
+            traditional_orphans.is_empty(),
+            "zh-Hant keys missing from en: {traditional_orphans:?}"
         );
         assert!(english_keys.len() > 200, "catalog parse looks wrong: {}", english_keys.len());
 
@@ -450,6 +539,7 @@ mod tests {
         ] {
             assert!(english_keys.contains(key), "en is missing {key}");
             assert!(chinese_keys.contains(key), "zh-Hans is missing {key}");
+            assert!(traditional_keys.contains(key), "zh-Hant is missing {key}");
         }
     }
 

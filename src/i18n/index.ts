@@ -11,29 +11,30 @@
  *   - no lazy chunking; both catalogs are a few kilobytes.
  */
 import { computed, inject, provide, ref, type ComputedRef, type InjectionKey } from "vue";
-import { FALLBACK_LOCALE, en, zhHans, type Locale } from "./catalog";
+import { FALLBACK_LOCALE, en, zhHans, zhHant, type Locale } from "./catalog";
 
 /**
  * The persisted `settings.language` values.
  *
  * `system` follows the operating system locale, resolved by
- * `resolveActiveLocale`. The other two force a language.
+ * `resolveActiveLocale`. The others force a language.
  */
-export type Language = "system" | "en" | "zh-Hans";
+export type Language = "system" | "en" | "zh-Hans" | "zh-Hant";
 
-export const LANGUAGE_OPTIONS: Language[] = ["system", "en", "zh-Hans"];
+export const LANGUAGE_OPTIONS: Language[] = ["system", "en", "zh-Hans", "zh-Hant"];
 
 /** Normalizes an unvalidated persisted value to a supported preference. */
 export function normalizeLanguage(value: unknown): Language {
-  return value === "en" || value === "zh-Hans" ? value : "system";
+  return value === "en" || value === "zh-Hans" || value === "zh-Hant"
+    ? value
+    : "system";
 }
 
 /**
  * True when a locale tag names a Simplified Chinese UI.
  *
  * Mirrors `src-tauri/src/locale.rs` so the frontend and the native menus make
- * the same decision. v1 ships no Traditional Chinese catalog, so `zh-TW`,
- * `zh-HK`, and `zh-Hant` fall back to English.
+ * the same decision.
  */
 export function isSimplifiedChineseLocale(systemLocale: string): boolean {
   const trimmed = systemLocale.trim().split(/[.@]/)[0];
@@ -46,11 +47,32 @@ export function isSimplifiedChineseLocale(systemLocale: string): boolean {
   return rest.includes("cn") || rest.includes("sg");
 }
 
+/**
+ * True when a locale tag names a Traditional Chinese UI.
+ *
+ * Mirrors `src-tauri/src/locale.rs`: `zh-Hant*` by declaration, plus the
+ * Traditional Chinese regions `zh-TW`, `zh-HK`, and `zh-MO`. A `zh-Hans`
+ * script subtag wins over a conflicting region (`zh-Hans-TW` is Simplified).
+ */
+export function isTraditionalChineseLocale(systemLocale: string): boolean {
+  const trimmed = systemLocale.trim().split(/[.@]/)[0];
+  if (!trimmed) return false;
+  const subtags = trimmed.split(/[-_]/);
+  if (subtags[0]?.toLowerCase() !== "zh") return false;
+  const rest = subtags.slice(1).map((subtag) => subtag.toLowerCase());
+  if (rest.includes("hans")) return false;
+  if (rest.includes("hant")) return true;
+  return rest.includes("tw") || rest.includes("hk") || rest.includes("mo");
+}
+
 /** Resolves the preference plus the system locale to a concrete language. */
 export function resolveActiveLocale(language: Language, systemLocale: string): Locale {
   if (language === "en") return "en";
   if (language === "zh-Hans") return "zh-Hans";
-  return isSimplifiedChineseLocale(systemLocale) ? "zh-Hans" : FALLBACK_LOCALE;
+  if (language === "zh-Hant") return "zh-Hant";
+  if (isSimplifiedChineseLocale(systemLocale)) return "zh-Hans";
+  if (isTraditionalChineseLocale(systemLocale)) return "zh-Hant";
+  return FALLBACK_LOCALE;
 }
 
 export type TranslateParams = Record<string, string | number>;
@@ -58,6 +80,7 @@ export type TranslateParams = Record<string, string | number>;
 const catalogs: Record<Locale, Record<string, string>> = {
   en,
   "zh-Hans": zhHans,
+  "zh-Hant": zhHant,
 };
 
 /**
@@ -130,5 +153,6 @@ export function useI18n(): I18n {
 export function languageOptionLabel(language: Language, t: I18n["t"]): string {
   if (language === "en") return t("settings.language.option.en");
   if (language === "zh-Hans") return t("settings.language.option.zhHans");
+  if (language === "zh-Hant") return t("settings.language.option.zhHant");
   return t("settings.language.option.system");
 }
