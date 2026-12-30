@@ -129,7 +129,7 @@ pub fn spawn_update_helper(
     }
     // Preparation re-verifies the staged executables and publishes the
     // frozen envelope (idempotently, by write generation).
-    let command: HandoffCommand = prepare_handoff(session, paths.install()).map_err(SpawnError::Prepare)?;
+    let command: HandoffCommand = prepare_handoff(session, paths).map_err(SpawnError::Prepare)?;
     // Re-confirm the installed source version right before the launch: a
     // rollback or reinstall between staging and now must refuse here.
     confirm_source(paths).map_err(|detail| SpawnError::SourceVersion { detail })?;
@@ -249,11 +249,7 @@ mod tests {
         let updates_root = base.join("updates");
         let install_root = base.join("install");
         std::fs::create_dir_all(&install_root).unwrap();
-        std::fs::write(
-            install_root.join("installation-receipt.json"),
-            format!(r#"{{"installationId":"{}"}}"#, uuid::Uuid::new_v4()),
-        )
-        .unwrap();
+        crate::updater::session::write_complete_test_receipt(&install_root);
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let dir = updates_root.join("sessions").join(&session_id);
@@ -437,10 +433,8 @@ mod tests {
 
     /// The preparation step reads the installation receipt from the canonical
     /// install root of the supplied Paths; place the fixture receipt there.
-    fn place_receipt(session: &UpdateSession, paths: &desktop_todo_maintenance::paths::Paths) {
-        let fixture_root = session.dir.ancestors().nth(3).unwrap().join("install");
-        let receipt = std::fs::read(fixture_root.join("installation-receipt.json")).unwrap();
+    fn place_receipt(_session: &UpdateSession, paths: &desktop_todo_maintenance::paths::Paths) {
         std::fs::create_dir_all(paths.install()).unwrap();
-        std::fs::write(paths.receipt(), receipt).unwrap();
+        crate::updater::session::write_complete_test_receipt(paths.install());
     }
 }
