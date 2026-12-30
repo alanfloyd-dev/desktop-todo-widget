@@ -127,19 +127,11 @@ fn current_process_identity() -> Result<ProcessIdentity, PrepareError> {
 /// The installation UUID, read from the validated receipt at the install
 /// root — the session's own installationId is written from this receipt for
 /// the helper to cross-check against the installation it validates.
-fn installation_id_from_receipt(install_root: &Path) -> Result<String, PrepareError> {
-    let receipt_path = install_root.join("installation-receipt.json");
-    let bytes = std::fs::read(&receipt_path).map_err(|e| PrepareError::Io {
-        detail: format!("installation receipt unreadable: {e}"),
-    })?;
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct InstallationId {
-        installation_id: String,
-    }
-    let parsed: InstallationId = serde_json::from_slice(&bytes)
-        .map_err(|e| PrepareError::Io { detail: format!("installation receipt malformed: {e}") })?;
-    Ok(parsed.installation_id)
+fn installation_id_from_receipt(paths: &desktop_todo_maintenance::paths::Paths) -> Result<String, PrepareError> {
+    let receipt = desktop_todo_maintenance::receipt::Receipt::load(paths)
+        .map_err(|e| PrepareError::Io { detail: format!("installation receipt invalid: {e}") })?
+        .ok_or_else(|| PrepareError::Io { detail: "installation receipt missing".into() })?;
+    Ok(receipt.installation_id)
 }
 
 /// Prepare the frozen helper handoff for a staged, recovered session:
@@ -155,8 +147,9 @@ fn installation_id_from_receipt(install_root: &Path) -> Result<String, PrepareEr
 /// only cause a refusal.
 pub fn prepare_handoff(
     session: &UpdateSession,
-    install_root: &Path,
+    paths: &desktop_todo_maintenance::paths::Paths,
 ) -> Result<HandoffCommand, PrepareError> {
+    let install_root = paths.install();
     if session.record.state != MilestoneState::PackageStaged {
         return Err(PrepareError::NotStaged);
     }
@@ -182,7 +175,7 @@ pub fn prepare_handoff(
     desktop_todo_maintenance::package_zip::verify_staged_executables(&staged_dir, &expectations)
         .map_err(PrepareError::StagedVerification)?;
 
-    let installation_id = installation_id_from_receipt(install_root)?;
+    let installation_id = installation_id_from_receipt(paths)?;
     // The updates root is the session directory's grandparent:
     // <updates>/sessions/<id>.
     let updates_root = session
@@ -234,9 +227,66 @@ pub fn prepare_handoff(
     })
 }
 
+
+#[cfg(test)]
+pub(crate) fn receipt_test_paths(root: &Path) -> desktop_todo_maintenance::paths::Paths {
+    desktop_todo_maintenance::paths::Paths::sandbox(root.parent().unwrap().to_path_buf(), "receipt-test")
+}
+#[cfg(test)]
+pub(crate) fn write_complete_test_receipt(root: &Path) {
+    use desktop_todo_maintenance::{receipt::{Receipt, FileRecord, Lifecycle}, resources::Resource};
+    let paths = receipt_test_paths(root);
+    let files = [Resource::MainExecutable, Resource::MaintenanceHelper].map(|identity| FileRecord {
+        identity, version: "1.1.0".into(), size: 2, sha256: "a".repeat(64),
+    }).to_vec();
+    let mut receipt = Receipt::new(&paths, "1.1.0", files, true);
+    receipt.lifecycle_state = Lifecycle::Installed;
+    receipt.save(&paths).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_receipt_validation_at_handoff() {
+        let fixture = staged_fixture("complete-receipt");
+        let paths = receipt_test_paths(&fixture.install_root);
+        let path = paths.receipt();
+        let valid = std::fs::read(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        assert_eq!(installation_id_from_receipt(&paths).unwrap(), value["installationId"].as_str().unwrap());
+        let envelope = fixture.updates_root.join("sessions").join(&fixture.session.id).join("session.json");
+        let rejected = || {
+            assert!(prepare_handoff(&fixture.session, &paths).is_err());
+            assert!(!envelope.exists(), "invalid receipt published a handoff");
+        };
+        std::fs::remove_file(&path).unwrap();
+        rejected();
+        let cases = [
+            ("installationId", serde_json::Value::Null),
+            ("installationId", serde_json::json!("forged")),
+            ("schemaVersion", serde_json::json!(99)),
+            ("appId", serde_json::json!("other.app")),
+            ("installRoot", serde_json::json!("C:\\Windows")),
+            ("dataRoot", serde_json::json!("C:\\Windows")),
+            ("unexpected", serde_json::json!(true)),
+        ];
+        for (key, replacement) in cases {
+            let mut bad = value.clone(); bad[key] = replacement;
+            std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(installation_id_from_receipt(&paths).is_err(), "accepted {key}");
+            rejected();
+        }
+        let mut missing = value.clone(); missing.as_object_mut().unwrap().remove("installationId");
+        std::fs::write(&path, serde_json::to_vec(&missing).unwrap()).unwrap();
+        rejected();
+        std::fs::write(&path, b"{").unwrap();
+        rejected();
+        std::fs::write(&path, valid).unwrap();
+        prepare_handoff(&fixture.session, &paths).unwrap();
+    }
+
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use desktop_todo_maintenance::update_session::{load_update_session, SessionPhase};
@@ -329,11 +379,7 @@ mod tests {
         let updates_root = base.join("updates");
         let install_root = base.join("install");
         std::fs::create_dir_all(&install_root).unwrap();
-        std::fs::write(
-            install_root.join("installation-receipt.json"),
-            format!(r#"{{"installationId":"{}"}}"#, uuid::Uuid::new_v4()),
-        )
-        .unwrap();
+        write_complete_test_receipt(&install_root);
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let dir = updates_root.join("sessions").join(&session_id);
@@ -399,7 +445,7 @@ mod tests {
     fn prepare_produces_frozen_command_and_envelope() {
         let fixture = staged_fixture("prepare");
         let command =
-            prepare_handoff(&fixture.session, &fixture.install_root).expect("handoff prepares");
+            prepare_handoff(&fixture.session, &receipt_test_paths(&fixture.install_root)).expect("handoff prepares");
 
         // Frozen argv form, exact order, nothing else.
         assert_eq!(
@@ -459,7 +505,7 @@ mod tests {
             &desktop_todo_update_core::Version::parse("1.1.0").unwrap(),
         )
         .unwrap();
-        match prepare_handoff(&fixture.session, &fixture.install_root) {
+        match prepare_handoff(&fixture.session, &receipt_test_paths(&fixture.install_root)) {
             Err(PrepareError::NotStaged) => {}
             other => panic!("expected NotStaged, got {other:?}"),
         }
@@ -468,7 +514,7 @@ mod tests {
     #[test]
     fn prepare_is_idempotent_across_restarts_and_bumps_generation() {
         let fixture = staged_fixture("resume");
-        let first = prepare_handoff(&fixture.session, &fixture.install_root).unwrap();
+        let first = prepare_handoff(&fixture.session, &receipt_test_paths(&fixture.install_root)).unwrap();
         let dir = fixture
             .updates_root
             .join("sessions")
@@ -482,7 +528,7 @@ mod tests {
             &desktop_todo_update_core::Version::parse("1.1.0").unwrap(),
         )
         .unwrap();
-        let second = prepare_handoff(&recovered, &fixture.install_root).unwrap();
+        let second = prepare_handoff(&recovered, &receipt_test_paths(&fixture.install_root)).unwrap();
         assert_eq!(first.argv, second.argv, "frozen facts must not change");
         let envelope = load_update_session(&dir).unwrap();
         assert_eq!(envelope.generation, 2);
@@ -493,7 +539,7 @@ mod tests {
     #[test]
     fn prepare_refuses_to_repoint_a_tampered_envelope() {
         let fixture = staged_fixture("conflict");
-        prepare_handoff(&fixture.session, &fixture.install_root).unwrap();
+        prepare_handoff(&fixture.session, &receipt_test_paths(&fixture.install_root)).unwrap();
         let dir = fixture
             .updates_root
             .join("sessions")
@@ -503,7 +549,7 @@ mod tests {
             .unwrap()
             .replace("\"toVersion\": \"1.4.0\"", "\"toVersion\": \"1.5.0\"");
         std::fs::write(&path, text).unwrap();
-        match prepare_handoff(&fixture.session, &fixture.install_root) {
+        match prepare_handoff(&fixture.session, &receipt_test_paths(&fixture.install_root)) {
             Err(PrepareError::Publish(_)) => {}
             other => panic!("expected Publish conflict, got {other:?}"),
         }
@@ -521,7 +567,7 @@ mod tests {
             b"tampered",
         )
         .unwrap();
-        match prepare_handoff(&fixture.session, &fixture.install_root) {
+        match prepare_handoff(&fixture.session, &receipt_test_paths(&fixture.install_root)) {
             Err(PrepareError::StagedVerification(_)) => {}
             other => panic!("expected StagedVerification, got {other:?}"),
         }
