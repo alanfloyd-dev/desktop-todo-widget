@@ -686,6 +686,16 @@ fn launch_probation_child(
         kill_child(&mut child);
         return Err(error);
     }
+    // The exact child is still suspended, with its identity already durable.
+    // Return the retained handle to the ordinary health observer even on exit.
+    #[cfg(feature = "qa-probation-exit")]
+    if qa_exit_before_resume(
+        paths, validated, &mut child,
+        std::env::var("DTW_QA_EXIT_SESSION").ok().as_deref(),
+        std::env::var("DTW_QA_EXIT_MANIFEST").ok().as_deref(),
+    ) {
+        return Ok(LaunchedChild { identity, child: Some(child) });
+    }
     if let Err(error) = resume_process_threads(pid) {
         kill_child(&mut child);
         return Err(error);
@@ -694,6 +704,27 @@ fn launch_probation_child(
         identity,
         child: Some(child),
     })
+}
+
+#[cfg(feature = "qa-probation-exit")]
+fn qa_exit_before_resume(
+    paths: &Paths,
+    validated: &ValidatedHandoff,
+    child: &mut std::process::Child,
+    requested: Option<&str>,
+    digest: Option<&str>,
+) -> bool {
+    if requested != Some(validated.session_id()) || digest != Some(validated.manifest_sha256()) {
+        return false;
+    }
+    // Atomic cross-process claim outside the protocol session directory.
+    // Never truncate a pre-existing file. No claim means no injection.
+    let claim = paths.state().join(format!("qa-exit-{}.used", validated.session_id()));
+    if std::fs::File::create_new(claim).is_err() {
+        return false;
+    }
+    kill_child(child);
+    true
 }
 
 /// Journal the frozen `probationProcess` record immediately after process

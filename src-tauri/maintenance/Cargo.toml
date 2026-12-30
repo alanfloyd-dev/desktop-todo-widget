@@ -15,6 +15,8 @@ path = "src/main.rs"
 [features]
 # Explicitly opt-in; production binaries cannot redirect maintenance paths.
 qa = []
+# Scenario E only. Independent of sandbox path redirection.
+qa-probation-exit = []
 
 [build-dependencies]
 tauri-winres = "0.3.6"

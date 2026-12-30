@@ -745,6 +745,42 @@ fn timeout_terminates_child_and_rolls_back() {
     assert_eq!(fixture.display_version(), "1.1.0");
 }
 
+#[cfg(feature = "qa-probation-exit")]
+#[test]
+fn qa_exit_after_binding_uses_normal_observation_and_rollback() {
+    let fixture = probation_fixture("qa-exit");
+    let launch = |paths: &Paths, validated: &ValidatedHandoff, nonce: &str| {
+        let (mut child, identity) = spawn_suspended_probe(&fixture, nonce, "admission-order");
+        journal_probation_process(validated, &identity).unwrap();
+        let durable = fixture.envelope().probation_process.unwrap();
+        assert_eq!(durable.pid, child.id());
+        assert_eq!(durable.process_created_at, identity.process_created_at);
+        let id = Some(validated.session_id());
+        let digest = Some(validated.manifest_sha256());
+        assert!(!qa_exit_before_resume(paths, validated, &mut child, None, digest));
+        assert!(!qa_exit_before_resume(paths, validated, &mut child, Some("wrong"), digest));
+        assert!(!qa_exit_before_resume(paths, validated, &mut child, id, Some("wrong")));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(qa_exit_before_resume(paths, validated, &mut child, id, digest));
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(!qa_exit_before_resume(paths, validated, &mut child, id, digest));
+        Ok(LaunchedChild { identity, child: Some(child) })
+    };
+    let result = run_flow(&fixture, &controls(&launch)).unwrap();
+    let Settlement::RolledBack { reason } = result else { panic!("expected rollback") };
+    assert!(reason.contains("exited before any HealthAck"), "{reason}");
+    let journal = fixture.envelope();
+    assert_eq!(journal.phase, SessionPhase::RolledBack);
+    assert!(journal.accepted_health.is_none());
+    assert!(fixture.health_marker().is_none());
+    assert!(!fixture.paths.state().join("admission-order-marker.txt").exists());
+    assert_eq!(fixture.receipt().current_version.as_deref(), Some("1.1.0"));
+    assert_eq!(fixture.display_version(), "1.1.0");
+    for (name, expected) in [(crate::MAIN_EXE, &fixture.main_old), (crate::HELPER_EXE, &fixture.helper_old)] {
+        assert_eq!(&std::fs::read(fixture.paths.install().join(name)).unwrap(), expected);
+    }
+}
+
 #[test]
 fn child_exit_before_ack_rolls_back() {
     let fixture = probation_fixture("child-exit");

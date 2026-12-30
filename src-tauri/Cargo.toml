@@ -73,6 +73,8 @@ maintenance-qa = ["desktop-todo-maintenance/qa"]
 # without this feature the updater reads no QA environment variable at all.
 # Never enabled for release/packaging builds.
 discovery-qa = []
+# Explicit opt-in for the isolated Scenario E app + installed runner only.
+qa-probation-exit = ["desktop-todo-maintenance/qa-probation-exit"]
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38.2"

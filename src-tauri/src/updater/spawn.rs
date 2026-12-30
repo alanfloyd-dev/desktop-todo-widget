@@ -152,12 +152,53 @@ pub fn spawn_update_helper(
     })
 }
 
+#[cfg(feature = "qa-probation-exit")]
+fn qa_exit_session<'a>(
+    argv: &'a [String],
+    armed: Option<&str>,
+    used: &std::sync::atomic::AtomicBool,
+) -> Option<&'a str> {
+    let [mode, flag, id, digest_flag, digest] = argv else { return None };
+    if mode != "--update" || flag != "--session-id" || digest_flag != "--expected-manifest-sha256"
+        || desktop_todo_maintenance::receipt::validate_uuid(id).is_err()
+        || digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || armed != Some(digest.as_str())
+        || used.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return None;
+    }
+    Some(id)
+}
+
+#[cfg(all(test, feature = "qa-probation-exit"))]
+#[test]
+fn qa_exit_binds_only_the_first_matching_handoff() {
+    let used = std::sync::atomic::AtomicBool::new(false);
+    let id = uuid::Uuid::new_v4().to_string();
+    let digest = "a".repeat(64);
+    let args = ["--update", "--session-id", &id, "--expected-manifest-sha256", &digest].map(String::from);
+    assert_eq!(qa_exit_session(&args, None, &used), None);
+    assert_eq!(qa_exit_session(&args, Some(&"b".repeat(64)), &used), None);
+    assert_eq!(qa_exit_session(&args, Some(&digest), &used), Some(id.as_str()));
+    assert_eq!(qa_exit_session(&args, Some(&digest), &used), None);
+}
+
 /// The production spawn: exact path, exact argv, no window. Never a shell,
 /// never PATH lookup.
 pub fn spawn_helper_process(helper: &Path, argv: &[String]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new(helper)
-        .args(argv)
+    let mut command = std::process::Command::new(helper);
+    #[cfg(feature = "qa-probation-exit")]
+    {
+        use std::sync::atomic::AtomicBool;
+        static USED: AtomicBool = AtomicBool::new(false);
+        command.env_remove("DTW_QA_EXIT_SESSION");
+        let armed = std::env::var("DTW_QA_EXIT_MANIFEST").ok();
+        if let Some(id) = qa_exit_session(argv, armed.as_deref(), &USED) {
+            command.env("DTW_QA_EXIT_SESSION", id);
+        }
+    }
+    command.args(argv)
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .spawn()
         .map(|_child| ())
