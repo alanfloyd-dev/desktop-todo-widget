@@ -3694,6 +3694,20 @@ mod discovery_qa {
         // provider tag, same signed version) can drive the same probe
         // without touching this file: DTW_QA_EXPECT_TAG, default v1.2.0.
         let expected_tag = std::env::var("DTW_QA_EXPECT_TAG").unwrap_or_else(|_| "v1.2.0".into());
+        // Provider RC tags carry a stable manifest version plus an optional
+        // positive RC number; the signed protocol version has no suffix.
+        let tag_version = expected_tag.strip_prefix('v').expect("expected tag must start with v");
+        let version_text = if let Some((version, rc)) = tag_version.split_once("-rc") {
+            assert!(
+                !rc.is_empty() && !rc.starts_with('0') && rc.bytes().all(|b| b.is_ascii_digit()),
+                "expected RC tag must have a positive decimal RC number"
+            );
+            version
+        } else {
+            tag_version
+        };
+        let expected_version = desktop_todo_update_core::Version::parse(version_text)
+            .expect("expected tag must carry a valid stable manifest version");
         // Production-default visibility: with the QA seam off, the
         // replacement RC must not be enumerated at all.
         let prod_config = DiscoveryConfig {
@@ -3778,9 +3792,9 @@ mod discovery_qa {
         )
         .expect("the RC verifies under the compiled production trust store");
         assert_eq!(
-            target.manifest().version().to_string(),
-            "1.2.0",
-            "the discovered candidate is the v1.2.0 RC"
+            target.manifest().version(),
+            &expected_version,
+            "the discovered candidate must match the expected tag's manifest version"
         );
 
         // 3. REAL package download through the same transport policy,
