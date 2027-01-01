@@ -1333,7 +1333,7 @@ pub(crate) fn execute_rollback(
                 detail: e.to_string(),
             },
         )?;
-        paths::move_replace(&workspace, &plan.destination).map_err(|e| {
+        paths::move_runtime(&workspace, &plan.destination).map_err(|e| {
             MutationError::RollbackRestore {
                 resource: plan.filename.clone(),
                 detail: e.to_string(),
@@ -1730,7 +1730,23 @@ pub fn recover_and_execute_with(
     validate_uuid(session_id).map_err(|e| {
         Error::new(ErrorKind::InvalidInstallation, format!("--session-id: {e}"))
     })?;
-    let _gate = Gate::acquire(paths).map_err(Error::from)?;
+    // A verified recovery runner can start before its installed parent
+    // returns from spawn and drops the staging gate. Never skip the gate.
+    let runner = apply::detect_runner_provenance(paths)?.is_some();
+    let mut retries = if runner {
+        apply::RUNNER_READY_ATTEMPTS
+    } else {
+        0
+    };
+    let _gate = loop {
+        match Gate::acquire(paths) {
+            Err(e) if e.kind == ErrorKind::LockUnavailable && retries > 0 => {
+                retries -= 1;
+                std::thread::sleep(apply::RETRY_INTERVAL);
+            }
+            result => break result?,
+        }
+    };
     let classification =
         apply::classify_update_recovery(paths, trust, session_id).map_err(Error::from)?;
     let state = classification.state.clone();

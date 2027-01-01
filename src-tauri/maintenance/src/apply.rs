@@ -97,7 +97,9 @@ pub enum MutationError {
     CallerExited { pid: u32 },
     /// The live caller does not match the recorded identity.
     CallerIdentityMismatch { detail: String },
-    /// Another live owner holds the exclusive application lease.
+    /// An update-time exclusivity check could not be completed. The detail
+    /// names the failing operation (`gate.acquire`, `lease.acquire`, or
+    /// `legacy.scan`) and preserves the underlying error text where available.
     LeaseBusy { detail: String },
     /// The receipt could not make the frozen `Updating` transition.
     LifecycleTransition { detail: String },
@@ -200,7 +202,7 @@ impl std::fmt::Display for MutationError {
             Self::CallerIdentityMismatch { detail } => {
                 write!(f, "live caller identity mismatch: {detail}")
             }
-            Self::LeaseBusy { detail } => write!(f, "exclusive application lease busy: {detail}"),
+            Self::LeaseBusy { detail } => write!(f, "maintenance operation unavailable: {detail}"),
             Self::LifecycleTransition { detail } => {
                 write!(f, "Updating lifecycle transition failed: {detail}")
             }
@@ -791,7 +793,7 @@ fn replace_resource(paths: &Paths, plan: &ResourcePlan, session_id: &str) -> Res
     )?;
     // Identity re-check immediately before the mutation (TOCTOU discipline).
     assert_no_reparse(&plan.destination)?;
-    paths::move_replace(&workspace, &plan.destination).map_err(|e| MutationError::ReplacementFailed {
+    paths::move_runtime(&workspace, &plan.destination).map_err(|e| MutationError::ReplacementFailed {
         resource: plan.filename.to_string(),
         detail: e.to_string(),
     })?;
@@ -969,14 +971,23 @@ pub(crate) fn wait_exclusive_lease(
     attempts: u32,
     interval: Duration,
 ) -> Result<lock::AppLease, MutationError> {
+    let mut last = None;
     for _ in 0..attempts {
         match lock::exclusive_app(paths) {
             Ok(lease) => return Ok(lease),
-            Err(_) => std::thread::sleep(interval),
+            Err(error) => {
+                last = Some(error);
+                std::thread::sleep(interval);
+            }
         }
     }
     Err(MutationError::LeaseBusy {
-        detail: "the application lease never released".to_string(),
+        detail: format!(
+            "operation=lease.acquire attempts={attempts} intervalMs={} lastError={}",
+            interval.as_millis(),
+            last.map(|error| error.to_string())
+                .unwrap_or_else(|| "no acquisition attempt was made".to_string())
+        ),
     })
 }
 
@@ -1002,7 +1013,8 @@ struct ReadyMarker {
 /// **The replacement phase's success endpoint is the durable
 /// `ReplacedAwaitingLaunch` state**: both executables replaced and verified,
 /// receipt `Updating`, backups retained — and, deliberately, the exclusive
-/// lease still held by this process. The returned validated handoff and
+/// lease still held by this process. Keep the returned gate alive through
+/// settlement, including after the lease is released. The handoff and
 /// lease are exactly what the Phase 2D-B probation flow continues from: it
 /// journals the probation-ready record, releases the lease, launches the
 /// child and owns the commit/rollback decision. Nothing here commits,
@@ -1013,13 +1025,13 @@ pub fn continue_update_transaction(
     runner_dir: &Path,
     session_id: &str,
     expected_manifest_sha256: &str,
-) -> Result<(ValidatedHandoff, lock::AppLease), MutationError> {
+) -> Result<(ValidatedHandoff, lock::AppLease, Gate), MutationError> {
     validate_uuid(session_id).map_err(|e| {
         MutationError::Validation(HandoffError::CliArgument {
             detail: e.to_string(),
         })
     })?;
-    let _gate = Gate::acquire(paths).map_err(|e| MutationError::LeaseBusy {
+    let gate = Gate::acquire(paths).map_err(|e| MutationError::LeaseBusy {
         detail: e.to_string(),
     })?;
     paths::atomic_write(
@@ -1041,7 +1053,7 @@ pub fn continue_update_transaction(
         detail: e.to_string(),
     })?;
     apply_replacements(paths, &validated)?;
-    Ok((validated, lease))
+    Ok((validated, lease, gate))
 }
 
 /// Stage the session runner: copy this (installed helper) image into a fresh
@@ -1236,6 +1248,33 @@ pub fn detect_runner_provenance(paths: &Paths) -> Result<Option<PathBuf>, Mutati
     Ok(Some(parent.to_path_buf()))
 }
 
+/// Recovery may replace or restore the installed helper itself. Run it from
+/// the same verified private copy as an update, preserving the frozen argv.
+pub fn delegate_recovery(paths: &Paths, session_id: &str) -> Result<bool, Error> {
+    delegate_recovery_with(paths, session_id, &spawn_runner_process)
+}
+
+fn delegate_recovery_with(
+    paths: &Paths,
+    session_id: &str,
+    spawn: &dyn Fn(&Path, &[String]) -> Result<(), MutationError>,
+) -> Result<bool, Error> {
+    validate_uuid(session_id).map_err(|e| {
+        Error::new(ErrorKind::InvalidInstallation, format!("--session-id: {e}"))
+    })?;
+    if detect_runner_provenance(paths)?.is_some() {
+        return Ok(false);
+    }
+    if !paths::equal(&std::env::current_exe()?, &paths.install().join(HELPER_EXE)) {
+        // An external trusted repair copy is already outside the replacement set.
+        return Ok(false);
+    }
+    let _gate = Gate::acquire(paths)?;
+    let (runner, _) = stage_runner_copy(paths)?;
+    spawn(&runner, &["--recover".into(), "--session-id".into(), session_id.into()])?;
+    Ok(true)
+}
+
 /// The full production `--update` entry: detects whether this process is the
 /// installed helper or a verified session runner and executes the
 /// corresponding half. The runner half completes the replacement phase (the
@@ -1247,7 +1286,7 @@ pub fn detect_runner_provenance(paths: &Paths) -> Result<Option<PathBuf>, Mutati
 pub fn update_entry(paths: &Paths, session_id: &str, expected_manifest_sha256: &str) -> Result<(), Error> {
     let trust = desktop_todo_update_core::production_trust_store();
     if let Some(runner_dir) = detect_runner_provenance(paths).map_err(Error::from)? {
-        let (validated, lease) =
+        let (validated, lease, _gate) =
             continue_update_transaction(paths, &trust, &runner_dir, session_id, expected_manifest_sha256)
                 .map_err(Error::from)?;
         crate::probation::settle_after_apply(paths, &trust, validated, lease)
@@ -1860,7 +1899,7 @@ mod tests {
                 &runner_dir,
                 &self.session_id,
                 &self.digest,
-            )
+            ).map(|(handoff, lease, _gate)| (handoff, lease))
         }
         fn classify(&self) -> RecoveryClassification {
             classify_update_recovery(&self.paths, &self.trust, &self.session_id).unwrap()
@@ -1888,7 +1927,11 @@ mod tests {
         paths::create_dir(paths.state()).unwrap();
 
         let main_old = payload(3);
-        let helper_old = payload(4);
+        let helper_old = if tag == "rec" {
+            std::fs::read(std::env::current_exe().unwrap()).unwrap()
+        } else {
+            payload(4)
+        };
         let main_new = payload(1);
         let helper_new = payload(2);
 
@@ -2030,6 +2073,84 @@ mod tests {
             main_new,
             helper_new,
         }
+    }
+
+    // Execute a real mapped Windows image from the installed slot. Calling
+    // recover_and_execute_with directly in libtest would hide self-replacement.
+    #[test]
+    fn recovery_from_installed_image_after_pre_intent_interruption() {
+        const FILTER: &str = "recovery_from_installed_image_after_pre_intent_interruption";
+        const CHILD: &str = "DTW_LIBTEST_RECOVERY_CASE";
+        if let Ok(case) = std::env::var(CHILD) {
+            let (id, sid) = case.split_once('/').unwrap();
+            validate_uuid(id).unwrap();
+            validate_uuid(sid).unwrap();
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
+                .join("target").join("apply-tests").join(format!("rec-{id}"));
+            let paths = Paths::sandbox(root.clone(), id);
+            let installed = paths.install().join(HELPER_EXE);
+            let parent = paths::equal(&std::env::current_exe().unwrap(), &installed);
+            let delegated = delegate_recovery_with(&paths, sid, &|image, args| {
+                assert_eq!(args, &["--recover", "--session-id", sid]);
+                Command::new(image).arg(FILTER).spawn().unwrap();
+                Ok(())
+            }).unwrap();
+            if !delegated {
+                crate::probation::recover_and_execute_with(&paths, &test_trust(), sid).unwrap();
+                std::fs::write(root.join("done"), b"ok").unwrap();
+            }
+            assert_eq!(parent, delegated);
+            return;
+        }
+        let f = tx_fixture("rec");
+        let root = f.paths.install().parent().unwrap();
+        let id = root.file_name().unwrap().to_str().unwrap().strip_prefix("rec-").unwrap();
+        let old = f.receipt();
+        paths::create_dir(f.paths.data()).unwrap();
+        let data = f.paths.data().join("sentinel");
+        std::fs::write(&data, b"keep").unwrap();
+        f.begin().unwrap();
+        assert!(matches!(f.classify().state, MutationRecoveryState::UpdatingNoMutation));
+        let status = Command::new(f.paths.install().join(HELPER_EXE))
+            .arg(FILTER).env(CHILD, format!("{id}/{}", f.session_id)).status().unwrap();
+        assert!(status.success());
+        for _ in 0..300 {
+            if root.join("done").is_file() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(root.join("done").is_file());
+        // The signed synthetic target cannot start. Real rollback must
+        // restore both files, also after another recovery/cleanup pass.
+        for _ in 0..2 {
+            let r = f.receipt();
+            assert_eq!(r.lifecycle_state, Lifecycle::Installed);
+            assert_eq!(r.installation_id, old.installation_id);
+            assert_eq!(r.current_version, old.current_version);
+            assert!(r.maintenance.active_session_id.is_none());
+            assert_eq!(std::fs::read(&data).unwrap(), b"keep");
+            assert_eq!(std::fs::read(f.paths.install().join(MAIN_EXE)).unwrap(), f.main_old);
+            assert_eq!(std::fs::read(f.paths.install().join(HELPER_EXE)).unwrap(), f.helper_old);
+            assert!(lock::enter_app(&f.paths).is_ok());
+            crate::probation::recover_and_execute_with(&f.paths, &f.trust, &f.session_id).unwrap();
+        }
+    }
+
+    #[test]
+    fn runner_owns_admission_across_apply_to_probation() {
+        let f = tx_fixture("gate");
+        f.begin().unwrap();
+        let dir = f.paths.state().join("runners").join("test-runner");
+        paths::create_dir(&dir).unwrap();
+        let transaction = continue_update_transaction(
+            &f.paths, &f.trust, &dir, &f.session_id, &f.digest,
+        ).unwrap();
+        let paths = &f.paths;
+        let admitted = std::thread::scope(|s| {
+            s.spawn(|| Gate::acquire(paths).is_ok()).join().unwrap()
+        });
+        assert!(!admitted, "ordinary admission raced the active runner");
+        drop(transaction);
+        assert!(Gate::acquire(paths).is_ok());
     }
 
     fn journal_resource(fixture: &Fixture, identity: &str) -> crate::update_session::SessionResource {
@@ -2405,14 +2526,51 @@ mod tests {
         // the lease primitive without admission — the receipt is Updating
         // during the transaction by design).
         let app = crate::lock::shared_app(&fixture.paths).unwrap();
+        let last_error = crate::lock::exclusive_app(&fixture.paths)
+            .unwrap_err()
+            .to_string();
         let error = match wait_exclusive_lease(&fixture.paths, 2, Duration::from_millis(1)) {
             Err(error) => error,
             Ok(_) => panic!("lease should be busy while the app instance runs"),
         };
         assert!(matches!(error, MutationError::LeaseBusy { .. }), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("operation=lease.acquire"), "{text}");
+        assert!(text.contains("attempts=2"), "{text}");
+        assert!(text.contains(&last_error), "{text}");
         drop(app);
         // Crash-release semantics: a dropped lease is immediately available.
         assert!(wait_exclusive_lease(&fixture.paths, 2, Duration::from_millis(1)).is_ok());
+    }
+
+    #[test]
+    fn gate_refusal_is_distinct_from_lease_and_legacy_checks() {
+        let fixture = tx_fixture("continue-gate-operation");
+        fixture.begin().unwrap();
+        let error = std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let paths = &fixture.paths;
+            let holder = scope.spawn(move || {
+                let _held = Gate::acquire(paths).unwrap();
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let result = fixture.continue_apply();
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            match result {
+                Err(error) => error,
+                Ok(_) => panic!("a second gate holder must not enter the transaction"),
+            }
+        });
+        assert!(matches!(error, MutationError::LeaseBusy { .. }), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("operation=gate.acquire"), "{text}");
+        assert!(text.contains("status 258"), "{text}");
+        assert!(!text.contains("operation=lease.acquire"), "{text}");
+        assert!(!text.contains("operation=legacy.scan"), "{text}");
     }
 
     #[test]

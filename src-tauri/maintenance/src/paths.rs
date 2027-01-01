@@ -325,9 +325,23 @@ pub fn remove_empty_dir(path: &Path) -> Result<bool> {
 /// destination handle across the call, so the bounded retry cannot mask an
 /// in-process leak. It never retries other errors.
 pub fn move_replace(source: &Path, destination: &Path) -> Result<()> {
-    const WAITS_MS: [u64; 6] = [1, 2, 5, 10, 20, 40];
+    move_with_backoff(source, destination, &[1, 2, 5, 10, 20, 40])
+}
+
+/// The installed helper can still be mapped when its runner takes over.
+/// Retry only the atomic move of this slot on the same transient errors.
+/// Journal, receipt and other moves keep their original 78 ms bound.
+pub(crate) fn move_runtime(source: &Path, destination: &Path) -> Result<()> {
+    if destination.file_name().and_then(|s| s.to_str()) == Some(crate::HELPER_EXE) {
+        move_with_backoff(source, destination, &[1, 2, 5, 10, 20, 40, 80, 160, 320, 640, 1280, 2560])
+    } else {
+        move_replace(source, destination)
+    }
+}
+
+fn move_with_backoff(source: &Path, destination: &Path, waits_ms: &[u64]) -> Result<()> {
     let mut last = None;
-    for attempt in 0..=WAITS_MS.len() {
+    for attempt in 0..=waits_ms.len() {
         let result = unsafe {
             MoveFileExW(
                 PCWSTR(wide(source).as_ptr()),
@@ -346,7 +360,7 @@ pub fn move_replace(source: &Path, destination: &Path) -> Result<()> {
                 ) =>
             {
                 last = Some(e);
-                match WAITS_MS.get(attempt) {
+                match waits_ms.get(attempt) {
                     Some(wait) => std::thread::sleep(std::time::Duration::from_millis(*wait)),
                     // The ladder is exhausted while the error class is still
                     // exactly a retryable conflict: report the bounded-retry
@@ -371,7 +385,7 @@ pub fn move_replace(source: &Path, destination: &Path) -> Result<()> {
         format!(
             "Atomic replace {}: still denied after {} retries (last win32 code {:#010x}): {}",
             destination.display(),
-            WAITS_MS.len(),
+            waits_ms.len(),
             last.as_ref().expect("retry exhausted implies an error").code().0 as u32,
             last.as_ref().expect("retry exhausted implies an error").to_string()
         ),
@@ -466,6 +480,26 @@ pub fn remove_stale_temps(dir: &Path, stems: &[&str]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_helper_move_survives_late_image_release() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
+            .join("target").join("paths-tests").join(uuid::Uuid::new_v4().to_string());
+        create_dir(&root).unwrap();
+        let dest = root.join(crate::HELPER_EXE);
+        let src = root.join("replacement");
+        fs::write(&dest, b"old").unwrap();
+        fs::write(&src, b"new").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(1).open(&dest).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        move_runtime(&src, &dest).unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// Regression for the Phase 1 blocker: publishing a receipt failed with
     /// ACCESS_DENIED when the replace raced a real-time filter driver, and

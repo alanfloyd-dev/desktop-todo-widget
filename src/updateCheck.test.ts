@@ -175,11 +175,26 @@ describe("manual update check state machine", () => {
     expect(checker.phase.value).toBe("available");
     expect(checker.availableVersion.value).toBe("1.2.1");
     expect(checker.errorKey.value).toBe("settings.update.error.installFailed");
+    expect(checker.errorAction.value).toBe("install");
 
     // The failed action is retryable.
     await checker.install();
     expect(invoke).toHaveBeenCalledWith("install_ready_update", { sessionId: "sid-2" });
     expect(checker.errorKey.value).toBeNull();
+  });
+
+  it("the available offer renders the install failure without removing retry", () => {
+    const availableStart = panelSource.indexOf(`v-else-if="updatePhase === 'available'"`);
+    const downloadingStart = panelSource.indexOf(
+      `v-else-if="updatePhase === 'downloading'"`,
+      availableStart,
+    );
+    expect(availableStart).toBeGreaterThan(-1);
+    expect(downloadingStart).toBeGreaterThan(availableStart);
+    const availableOffer = panelSource.slice(availableStart, downloadingStart);
+    expect(availableOffer).toContain('v-if="updateErrorKey"');
+    expect(availableOffer).toContain("{{ t(updateErrorKey) }}");
+    expect(availableOffer).toContain('@click="updateChecker.install()"');
   });
 
   it("install is refused outside the available phase", async () => {

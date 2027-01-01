@@ -1001,6 +1001,11 @@ function cloneProfiles(profiles: AppearanceProfiles): AppearanceProfiles {
                 :disabled="updateControlsDisabled"
                 @click="updateChecker.install()"
               >{{ updateInstallLabel }}</button>
+              <small
+                v-if="updateErrorKey"
+                class="settings-error"
+                role="alert"
+              >{{ t(updateErrorKey) }}</small>
               <small class="update-install-hint">{{ t("settings.update.installHint") }}</small>
             </template>
             <small v-else-if="updatePhase === 'downloading'" role="status">{{ t("settings.update.downloading") }}</small>

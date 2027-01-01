@@ -19,10 +19,12 @@ export interface UpdateBridge {
  * - `upToDate` — the bounded scan completed; nothing new this client can take.
  * - `available` — a newer version passed the full eligibility predicate;
  *   `availableVersion` is the verified manifest version, never a provider tag.
+ *   A failed prepare/install keeps this offer available, records `errorKey`
+ *   for localized display, and leaves install retryable.
  * - `downloading` — the controlled prepare (discover → persist → stage) and
  *   the frozen install handoff are in flight; the app exits on success.
- * - `error` — the last action failed; `errorKey` names the localized copy and
- *   the failed action can be retried.
+ * - `error` — a check failed; `errorKey` names the localized copy and the
+ *   check can be retried.
  */
 export type UpdatePhase =
   | "idle"
