@@ -94,7 +94,7 @@ const dayRolloverDraft = computed({
     </span>
     <div class="appearance-options" role="group" :aria-label="t('settings.language.label')">
       <button
-        v-for="option in (['system', 'en', 'zh-Hans'] as const)"
+        v-for="option in (['system', 'en', 'zh-Hans', 'zh-Hant'] as const)"
         :key="option"
         type="button"
         :class="{ active: language === option }"

@@ -26,10 +26,10 @@ export type TaskStatus = "pending" | "completed" | "cancelled" | "carried";
 /**
  * Product UI language preference.
  *
- * `system` follows the operating system locale; the other two force a
- * language. v1 supports English and Simplified Chinese only.
+ * `system` follows the operating system locale; the others force a
+ * language. Supports English, Simplified Chinese, and Traditional Chinese.
  */
-export type Language = "system" | "en" | "zh-Hans";
+export type Language = "system" | "en" | "zh-Hans" | "zh-Hant";
 
 export interface ReviewCounts {
   planned: number;
