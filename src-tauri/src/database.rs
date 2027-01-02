@@ -870,6 +870,90 @@ mod tests {
         }
     }
 
+    /// A representative v1.2.2 / RC3 schema-3 database must upgrade to the
+    /// v1.3.0 runtime without altering user data. The v1.3 migrations are
+    /// additive tables; tasks, categories, legacy shortcuts, weather cache,
+    /// and the settings document must remain readable.
+    #[test]
+    fn v122_schema_three_user_data_survives_v130_open() {
+        let path = temp_db_path("v122-v130-data");
+        {
+            let connection = Connection::open(&path).expect("schema-three database");
+            connection.execute_batch(MIGRATION_1).expect("migration one");
+            connection.execute_batch(MIGRATION_2).expect("migration two");
+            connection.execute_batch(MIGRATION_3).expect("migration three");
+            connection
+                .execute_batch(
+                    "INSERT INTO schema_migrations(version, applied_at) VALUES(1,1),(2,2),(3,3);
+                     INSERT INTO categories(id,name,color,sort_order,created_at,updated_at)
+                       VALUES('cat-1','工作 · 保留','#123456',2,100,101);
+                     INSERT INTO tasks(id,title,category_id,status,created_at,updated_at,scheduled_date,completed_at,sort_order)
+                       VALUES('task-1','保留的任务','cat-1','pending',100,101,'2027-01-02',NULL,3);
+                     INSERT INTO shortcuts(id,label,url,sort_order,enabled,created_at,updated_at)
+                       VALUES('legacy-shortcut','旧快捷方式','https://example.com/old',1,1,100,101);
+                     INSERT INTO weather_cache(location_key,temperature_unit,payload_json,fetched_at)
+                       VALUES('31.23,121.47','celsius','{\"temperature\":21}',100);
+                     INSERT INTO app_settings(key,value,updated_at)
+                       VALUES('product_settings','{\"mode\":\"sidebar\",\"displayName\":\"保留用户\",\"githubUsername\":\"LegacyName\",\"quickLinks\":[{\"id\":\"q1\",\"label\":\"Docs\",\"url\":\"https://example.com/docs\"}]}',101);",
+                )
+                .expect("representative v1.2.2 rows");
+        }
+
+        let database = Database::open(&path).expect("v1.3.0 must open schema 3");
+        assert_eq!(database.schema_version().expect("version"), 6);
+        assert!(database.table_exists("github_cache"));
+        assert!(database.table_exists("github_search_cache"));
+        assert!(database.table_exists("github_commits_cache"));
+        {
+            let connection = database.connection.lock().expect("database lock");
+            let task: (String, String, String, String, i64) = connection
+                .query_row(
+                    "SELECT title,category_id,status,scheduled_date,sort_order FROM tasks WHERE id='task-1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .expect("task preserved");
+            assert_eq!(task, ("保留的任务".into(), "cat-1".into(), "pending".into(), "2027-01-02".into(), 3));
+            let category: (String, String) = connection
+                .query_row(
+                    "SELECT name,color FROM categories WHERE id='cat-1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("category preserved");
+            assert_eq!(category, ("工作 · 保留".into(), "#123456".into()));
+            let shortcut: (String, String, i64) = connection
+                .query_row(
+                    "SELECT label,url,sort_order FROM shortcuts WHERE id='legacy-shortcut'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("legacy shortcut preserved");
+            assert_eq!(
+                shortcut,
+                (
+                    "旧快捷方式".into(),
+                    "https://example.com/old".into(),
+                    1
+                )
+            );
+            let weather: String = connection
+                .query_row(
+                    "SELECT payload_json FROM weather_cache WHERE location_key='31.23,121.47'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("weather cache preserved");
+            assert_eq!(weather, "{\"temperature\":21}");
+        }
+        assert_eq!(
+            database.setting("product_settings").expect("settings").as_deref(),
+            Some("{\"mode\":\"sidebar\",\"displayName\":\"保留用户\",\"githubUsername\":\"LegacyName\",\"quickLinks\":[{\"id\":\"q1\",\"label\":\"Docs\",\"url\":\"https://example.com/docs\"}]}")
+        );
+        drop(database);
+        remove_db(&path);
+    }
+
     /// Migration 5 upgrades an existing (schema-4, G1-era) database
     /// additively: the github_search_cache table appears, and the pre-existing
     /// G1 snapshot rows — the data this migration must never reinterpret —

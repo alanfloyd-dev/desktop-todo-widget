@@ -1,3 +1,23 @@
+# desktop-todo-widget v1.3.0 (unreleased engineering draft)
+
+This section prepares the source tree for the future `v1.3.0-rc1` candidate. It is not a release announcement. The candidate still requires an authorized clean build, production signing, and qualification before publication.
+
+## Highlights
+
+- **Componentized dashboard.** Todo, Review, Weather, and Shortcuts use extracted modules and controllers behind the existing shared serial queue. The module registry, layout spans, and collapse behavior preserve the current dashboard.
+- **Decomposed Settings.** About, Appearance, General, Modules, and Weather sections keep their existing settings and behavior in focused panels.
+- **Optional GitHub widget.** Public followers/stars, authored issue and pull-request totals, and today's public commits are available only after the user configures a username and enables the hidden-by-default module. Requests are unauthenticated, bounded, cached, and rate-limit aware. GitHub configuration and cache data are additive and rollback-safe for the reviewed v1.2.x runtime.
+- **Stronger maintenance recovery.** Recovery delegates to an independently verified runner, the maintenance gate remains held through settlement, Helper replacement uses a bounded conflict ladder, and installation receipts are fully validated before handoff.
+- **Clearer failure reporting.** Install failures render inside the retained update offer. Maintenance contention diagnostics distinguish gate acquisition, application-lease acquisition, and legacy-process detection while preserving available native error detail.
+- **Provider ordering correction.** Gitee enumeration explicitly requests newest-first order so the bounded scan remains useful as release history grows. Trust roots and verification are unchanged.
+- **Data compatibility.** v1.3 cache migrations are additive (`CREATE TABLE IF NOT EXISTS`); existing tasks, categories, quick links, weather data, and settings remain in place. The reviewed v1.2.2 runtime can reopen the resulting schema and preserves unknown v1.3 settings members through its flattened settings model.
+
+## Updating
+
+The exact production v1.2.x updater admits only reviewed same-minor patch hops and its v1.2.2 source also compiles the reviewed v1.2.x→v1.3.y bridge. The production v1.3.0 source admits only same-minor patch hops; it does not inherit a 1.2.x→1.3.x exception or authorize future minor-version hops. Prerelease visibility and migration from legacy updates are covered by the qualification strategy and operator policy; no prerelease discovery is enabled in default production builds.
+
+---
+
 # desktop-todo-widget v1.2.1
 
 Usability and updater-surface release: the first release with an in-app "Check for updates" entry, built on the signed update chain that shipped in v1.2.0.

@@ -946,7 +946,7 @@ impl AppState {
 mod tests {
     use super::{
         AppState, FloatingPresentation, LayoutEntry, ModuleLayout, ModuleLayoutV1,
-        ProductSettings, ProductWindowMode, QuickLink, SidebarSide,
+        ModuleVisibility, ProductSettings, ProductWindowMode, QuickLink, SidebarSide,
     };
     use crate::appearance::{AppearanceSettings, BackgroundType};
     use crate::database::Database;
@@ -3177,6 +3177,80 @@ mod tests {
         };
         assert_eq!(document.entries.len(), 2);
         assert_eq!(document.entries[1].id, "github");
+    }
+
+    /// v1.2.2 rollback model: the RC3 settings surface predates v1.3 module
+    /// visibility/layout and the GitHub username. It must keep those future
+    /// members in its flattened extras while still reading its own known
+    /// fields, and a re-upgrade must recover the typed v1.3 configuration.
+    #[test]
+    fn v122_surface_preserves_v130_module_and_github_configuration() {
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Deserialize, Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct V122SettingsModel {
+            mode: ProductWindowMode,
+            display_name: String,
+            quick_links: Vec<QuickLink>,
+            #[serde(flatten, default)]
+            extra: std::collections::BTreeMap<String, serde_json::Value>,
+        }
+
+        let current = ProductSettings {
+            mode: ProductWindowMode::Sidebar,
+            display_name: "Rollback Person".into(),
+            quick_links: vec![QuickLink::new(
+                "rb-link",
+                "Rollback Docs",
+                "https://example.com/rb",
+            )],
+            github_username: "OctoCat".into(),
+            module_visibility: ModuleVisibility {
+                todo: false,
+                github: true,
+                ..Default::default()
+            },
+            module_layout: ModuleLayout::V1(ModuleLayoutV1 {
+                entries: vec![
+                    LayoutEntry::new("todo", 0, 2),
+                    LayoutEntry::new("github", 3, 1),
+                ],
+                ..ModuleLayoutV1::default()
+            }),
+            ..Default::default()
+        };
+        let document = serde_json::to_string(&current).expect("serialize current");
+
+        let downgraded: V122SettingsModel =
+            serde_json::from_str(&document).expect("v1.2.2 surface parses v1.3 document");
+        assert_eq!(downgraded.display_name, "Rollback Person");
+        assert_eq!(downgraded.quick_links.len(), 1);
+        assert_eq!(
+            downgraded.extra.get("githubUsername"),
+            Some(&serde_json::json!("OctoCat"))
+        );
+        assert_eq!(
+            downgraded.extra["moduleVisibility"]["todo"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            downgraded.extra["moduleLayout"]["entries"][1]["id"],
+            serde_json::json!("github")
+        );
+
+        let reupgraded: ProductSettings = serde_json::from_str(
+            &serde_json::to_string(&downgraded).expect("v1.2.2 serializes"),
+        )
+        .expect("v1.3 parses v1.2.2 round-trip");
+        assert_eq!(reupgraded.github_username, "OctoCat");
+        assert!(!reupgraded.module_visibility.todo);
+        assert!(reupgraded.module_visibility.github);
+        let ModuleLayout::V1(layout) = reupgraded.module_layout else {
+            panic!("carried layout remains a valid version-1 document");
+        };
+        assert_eq!(layout.entries.len(), 2);
+        assert_eq!(layout.entries[1].id, "github");
     }
 
     /// A: persist-failure atomicity. A deterministic SQLite write failure —
