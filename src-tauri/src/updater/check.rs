@@ -23,9 +23,11 @@
 //! hop is eligible only when every durable write the target runtime can
 //! perform before HealthAck is proven compatible with a rollback runtime at
 //! `source`"). Only patch hops inside a reviewed minor series are admitted
-//! today (v1.2.x → v1.2.y); no cross-minor direct hop has been reviewed, so
-//! a future v1.3.0 stays invisible to this client until the publisher
-//! extends the policy — the frozen "highest reachable safe next hop"
+//! today (same major.minor patch hops). The historical v1.2.x → v1.3.y bridge
+//! review applies to the source v1.2.x updater, which compiles that bridge
+//! itself. A v1.3.0 source does not inherit that exception: it admits only
+//! same-minor patch hops, so 1.2.x→1.3.y and 1.3.x→1.4.y are ineligible from
+//! this runtime. That is the frozen "highest reachable safe next hop"
 //! behavior, not an availability failure.
 
 use serde::Serialize;
@@ -354,14 +356,21 @@ mod tests {
     }
 
     #[test]
-    fn compiled_hops_admit_only_patch_series() {
+    fn v130_compiled_hops_admit_only_same_minor_patch_hops() {
         let hops = CompiledHops;
         let v = |text: &str| Version::parse(text).unwrap();
         assert!(hops.hop_eligible(&v("1.2.0"), &v("1.2.1")));
         assert!(hops.hop_eligible(&v("1.2.1"), &v("1.2.9")));
+        // The historical bridge is compiled by the source 1.2.x updater, not
+        // inherited by a v1.3.0 runtime.
         assert!(!hops.hop_eligible(&v("1.2.0"), &v("1.3.0")));
+        assert!(!hops.hop_eligible(&v("1.2.2"), &v("1.3.0")));
         assert!(!hops.hop_eligible(&v("1.2.0"), &v("2.0.0")));
         assert!(!hops.hop_eligible(&v("1.3.0"), &v("1.2.9")));
+        assert!(hops.hop_eligible(&v("1.3.0"), &v("1.3.1")));
+        assert!(!hops.hop_eligible(&v("1.3.0"), &v("1.4.0")));
+        // Equal versions are rejected by the shared planner's frozen
+        // strictly-newer target gate before compatibility is considered.
     }
 
     /// No compiled endpoints is a discovery-layer failure, never an "up to

@@ -129,8 +129,24 @@ pub fn product_version(path: &Path) -> Result<String> {
 /// The current app holds a lease, older app builds do not. Refuse any live legacy
 /// product image (even a portable copy, because it shares the business DB).
 pub fn require_no_legacy_processes(paths: &Paths) -> Result<()> {
+    require_no_legacy_processes_inner(paths).map_err(legacy_scan_error)
+}
+
+fn legacy_scan_error(error: Error) -> Error {
+    Error::new(
+        error.kind,
+        format!("operation=legacy.scan: {}", error.detail),
+    )
+}
+
+fn require_no_legacy_processes_inner(paths: &Paths) -> Result<()> {
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|error| {
+            Error::new(
+                ErrorKind::Io,
+                format!("CreateToolhelp32Snapshot failed: {error}"),
+            )
+        })?;
         let result = (|| {
             let mut entry = PROCESSENTRY32W {
                 dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -149,8 +165,17 @@ pub fn require_no_legacy_processes(paths: &Paths) -> Result<()> {
                     .iter()
                     .any(|n| name.eq_ignore_ascii_case(n))
                 {
+                    let pid = entry.th32ProcessID;
                     // No termination by PID/name. Inaccessible identity also fails closed.
-                    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID).map_err(|_| Error::new(ErrorKind::MainProcessStillRunning, "A product-named process cannot be inspected; close it before maintenance"))?;
+                    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                        .map_err(|error| {
+                            Error::new(
+                                ErrorKind::MainProcessStillRunning,
+                                format!(
+                                    "OpenProcess failed for product-named process {name} (PID {pid}): {error}"
+                                ),
+                            )
+                        })?;
                     let mut image = vec![0u16; 32768];
                     let mut len = image.len() as u32;
                     let query = QueryFullProcessImageNameW(
@@ -159,8 +184,16 @@ pub fn require_no_legacy_processes(paths: &Paths) -> Result<()> {
                         PWSTR(image.as_mut_ptr()),
                         &mut len,
                     );
+                    let query = query.map_err(|error| error.to_string());
                     let _ = CloseHandle(handle);
-                    query?;
+                    query.map_err(|error| {
+                        Error::new(
+                            ErrorKind::Io,
+                            format!(
+                                "QueryFullProcessImageNameW failed for {name} (PID {pid}): {error}"
+                            ),
+                        )
+                    })?;
                     if paths.is_qa()
                         && !paths::equal(
                             Path::new(&String::from_utf16_lossy(&image[..len as usize])),
@@ -172,7 +205,9 @@ pub fn require_no_legacy_processes(paths: &Paths) -> Result<()> {
                     }
                     return Err(Error::new(
                         ErrorKind::MainProcessStillRunning,
-                        "Quit all desktop-todo-widget instances from their tray menus, then retry",
+                        format!(
+                            "product process {name} is still running (PID {pid}); quit all desktop-todo-widget instances from their tray menus, then retry"
+                        ),
                     ));
                 }
                 next = Process32NextW(snapshot, &mut entry);
@@ -667,6 +702,22 @@ fn remove_data(paths: &Paths, outcome: &mut Outcome) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_scan_error_preserves_operation_kind_and_native_detail() {
+        let error = legacy_scan_error(Error::new(
+            ErrorKind::MainProcessStillRunning,
+            "OpenProcess failed (0x00000005)",
+        ));
+        assert_eq!(error.kind, ErrorKind::MainProcessStillRunning);
+        assert!(
+            error
+                .detail
+                .starts_with("operation=legacy.scan: OpenProcess failed"),
+            "{error}"
+        );
+        assert!(error.detail.contains("0x00000005"), "{error}");
+    }
+
     #[test]
     fn version_ordering_is_semantic_and_fails_closed() {
         // The canonical policy lives in crate::version; the bootstrap's

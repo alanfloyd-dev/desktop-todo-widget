@@ -134,8 +134,13 @@ pub fn production_endpoints() -> Vec<ProviderEndpoints> {
         },
         ProviderEndpoints {
             kind: ProviderKind::Gitee,
+            // Gitee's /releases default listing is oldest-first. Pin the
+            // provider-supported newest-first order so the bounded scan
+            // still reaches recent releases after the provider history
+            // exceeds the compiled candidate bound. This changes discovery
+            // order only; it does not widen origins or trust.
             releases_url:
-                "https://gitee.com/api/v5/repos/alanfloyd-dev/desktop-todo-widget/releases?page=1&per_page={bound}"
+                "https://gitee.com/api/v5/repos/alanfloyd-dev/desktop-todo-widget/releases?page=1&per_page={bound}&direction=desc"
                     .to_string(),
             download_origin_allowlist: GITEE_DOWNLOAD_ORIGINS
                 .iter()
@@ -201,9 +206,11 @@ pub struct Enumeration {
 ///
 /// Ordering authority: the frozen contract requires newest→oldest bounded
 /// enumeration and forbids relying on a host's arbitrary "latest" shortcut,
-/// so the adapter enumerates the bounded releases list in the provider's own
-/// newest-first order. That order is discovery metadata only — scan order,
-/// never a trust decision — and no reordering happens anywhere else.
+/// so the adapter enumerates the bounded releases list in newest-first order.
+/// GitHub uses its default listing; Gitee explicitly requests descending
+/// order because its default listing is oldest-first. That order is discovery
+/// metadata only — scan order, never a trust decision — and no local
+/// reordering happens anywhere else.
 pub fn enumerate_candidates(
     client: &reqwest::blocking::Client,
     endpoints: &ProviderEndpoints,
@@ -346,4 +353,38 @@ fn asset_url_allowed(url: &str, endpoints: &ProviderEndpoints) -> bool {
         .download_origin_allowlist
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gitee_endpoint_pins_descending_order_without_widening_trust() {
+        let endpoints = production_endpoints();
+        assert_eq!(endpoints.len(), 2);
+
+        let github = &endpoints[0];
+        assert_eq!(github.kind, ProviderKind::GitHub);
+        assert!(github.releases_url.contains("per_page={bound}"));
+        assert!(!github.releases_url.contains("direction"));
+        assert_eq!(
+            github.download_origin_allowlist.len(),
+            GITHUB_DOWNLOAD_ORIGINS.len()
+        );
+
+        let gitee = &endpoints[1];
+        assert_eq!(gitee.kind, ProviderKind::Gitee);
+        assert!(
+            gitee
+                .releases_url
+                .contains("per_page={bound}&direction=desc"),
+            "Gitee must pin descending order: {}",
+            gitee.releases_url
+        );
+        assert_eq!(
+            gitee.download_origin_allowlist.len(),
+            GITEE_DOWNLOAD_ORIGINS.len()
+        );
+    }
 }

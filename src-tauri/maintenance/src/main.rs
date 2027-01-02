@@ -61,6 +61,9 @@ fn run() -> Result<()> {
         // bounded cleanup, or mark `recovery-required` on inconsistency.
         // Ambiguous evidence is never guessed through.
         [mode, flag, session_id] if mode == "--recover" && flag == "--session-id" => {
+            if apply::delegate_recovery(&paths, session_id)? {
+                return Ok(());
+            }
             let report = probation::recover_and_execute(&paths, session_id)?;
             native::message(&report, false);
             Ok(())

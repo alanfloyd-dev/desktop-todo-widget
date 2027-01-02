@@ -21,6 +21,15 @@ pub struct Gate {
 }
 impl Gate {
     pub fn acquire(paths: &Paths) -> Result<Self> {
+        Self::acquire_inner(paths).map_err(|error| {
+            Error::new(
+                error.kind,
+                format!("operation=gate.acquire: {}", error.detail),
+            )
+        })
+    }
+
+    fn acquire_inner(paths: &Paths) -> Result<Self> {
         paths::create_dir(paths.state())?;
         let name = paths::wide(format!(
             "Local\\desktop-todo-maintenance-{:x}",
@@ -31,13 +40,25 @@ impl Gate {
         let mutex = unsafe { CreateMutexW(Some(&attributes), false, PCWSTR(name.as_ptr()))? };
         let outcome = unsafe { WaitForSingleObject(mutex, 0) };
         if outcome != WAIT_OBJECT_0 && outcome != WAIT_ABANDONED {
+            let native = if outcome == WAIT_FAILED {
+                Some(unsafe { GetLastError().0 })
+            } else {
+                None
+            };
             unsafe {
                 let _ = CloseHandle(mutex);
             }
-            return Err(Error::new(
-                ErrorKind::LockUnavailable,
-                "Another maintenance operation is active",
-            ));
+            let detail = match native {
+                Some(code) => format!(
+                    "Another maintenance operation is active (gate mutex wait status {}; win32 error {code})",
+                    outcome.0
+                ),
+                None => format!(
+                    "Another maintenance operation is active (gate mutex wait status {})",
+                    outcome.0
+                ),
+            };
+            return Err(Error::new(ErrorKind::LockUnavailable, detail));
         }
         let path = paths.state().join("admission.lock");
         let result = (|| {
@@ -159,12 +180,32 @@ mod tests {
         drop(first);
         assert!(exclusive_app(&p).is_err());
         drop(second);
-        let gate = Gate::acquire(&p).unwrap();
-        assert!(Gate::acquire(&p).is_err());
+        let contention = std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let paths = &p;
+            let holder = scope.spawn(move || {
+                let _gate = Gate::acquire(paths).unwrap();
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let result = Gate::acquire(&p).map(|_| ());
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            match result {
+                Err(error) => error,
+                Ok(()) => panic!("a second maintenance gate must not be admitted"),
+            }
+        });
+        assert!(
+            contention.detail.contains("operation=gate.acquire"),
+            "{contention}"
+        );
+        assert!(contention.detail.contains("status 258"), "{contention}");
         let exclusive = exclusive_app(&p).unwrap();
         assert!(enter_app(&p).is_err());
         drop(exclusive);
-        drop(gate);
         std::fs::write(p.state().join("active-uninstall.json"), "{}").unwrap();
         assert!(enter_app(&p).is_err());
     }

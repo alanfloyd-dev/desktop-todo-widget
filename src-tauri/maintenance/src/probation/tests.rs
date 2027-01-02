@@ -263,7 +263,7 @@ fn probation_fixture(tag: &str) -> Fixture {
     // exit — recovery flows re-acquire it themselves.
     let runner_dir = paths.state().join("runners").join("fixture-runner");
     paths::create_dir(&runner_dir).unwrap();
-    let (_validated, _lease) = crate::apply::continue_update_transaction(
+    let (_validated, _lease, _gate) = crate::apply::continue_update_transaction(
         &paths,
         &trust,
         &runner_dir,
