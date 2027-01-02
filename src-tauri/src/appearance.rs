@@ -1339,7 +1339,7 @@ mod tests {
             "the panel-bottom error message must be gone"
         );
 
-        // Both languages have the copy for every rejection reason.
+        // All three UI catalogs have the copy for every rejection reason.
         let catalog = include_str!("../../src/i18n/catalog.ts");
         for key in [
             "settings.error.imageUnsupported",
@@ -1348,8 +1348,8 @@ mod tests {
         ] {
             assert_eq!(
                 catalog.matches(&format!("\"{key}\":")).count(),
-                2,
-                "{key} must exist in English and Simplified Chinese"
+                3,
+                "{key} must exist in English, Simplified Chinese, and Traditional Chinese"
             );
         }
     }
